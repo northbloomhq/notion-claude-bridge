@@ -8,11 +8,15 @@
   </a>
 </p>
 
+<p align="center"><strong>Grow forward.</strong></p>
+
 # Notion to Claude Code bridge
 
 Put a task on a Notion board, assign it to the coding agent, and get back a pull request with a preview site. A person reviews and merges it.
 
-This is a small Python tool built by Northbloom. It polls a Notion task database. When a task is assigned to the coding agent (Claude Code), the tool runs Claude Code on the task inside a bubblewrap sandbox, then pushes the result as a branch, opens a pull request and uploads a static preview to Cloudflare Pages. It reports back on the Notion task. Tasks assigned to other AI agents are announced once to a webhook. The tool never merges and never deploys to production.
+Built by [Northbloom](https://northbloom.pages.dev/en/) · [Start a project](https://northbloom.pages.dev/en/contact/#contact)
+
+This is a small Python tool. It polls a Notion task database. When a task is assigned to the coding agent (Claude Code), the tool runs Claude Code on the task inside a bubblewrap sandbox, then pushes the result as a branch, opens a pull request and uploads a static preview to Cloudflare Pages. It reports back on the Notion task. Tasks assigned to other AI agents are announced once to a webhook. The tool never merges and never deploys to production.
 
 We built it for our own task board and use it for work on our own website.
 
@@ -115,7 +119,7 @@ On every poll, the bridge also looks for tasks with the "to do" status whose own
 
 ## Northbloom
 
-Northbloom builds and improves products and IT for small and mid-sized companies. We help keep your systems, tools and infrastructure running smoothly.
+We build and improve products and IT for small and mid-sized companies. We help keep your systems, tools and infrastructure running smoothly.
 
 [northbloom.pages.dev](https://northbloom.pages.dev/en/) · [Start a project](https://northbloom.pages.dev/en/contact/#contact)
 
