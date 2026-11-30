@@ -1,0 +1,72 @@
+# Example configuration. Copy this file to config.toml and fill in your values.
+# config.toml is ignored by git. Do not put secrets in either file: tokens and
+# the webhook URL and key go in the secrets file (default
+# ~/.config/northbloom-bridge/env, mode 600; override with BRIDGE_SECRETS).
+# Run `./bridge.py schema` to see your task database's property names.
+
+[notion]
+# Id of the Notion database that holds the tasks (the 32 hex characters in its URL).
+database_id = "00000000000000000000000000000000"
+# Seconds between polls in `loop` mode.
+poll_seconds = 60
+# Name of the person who reviews and merges. It is used in the notes, pull
+# request text and the agent prompt, and tasks owned by this name are never
+# announced to the other agents (unless [grok_webhook] skip_owners overrides it).
+maintainer = "Maintainer"
+
+# Select property that names who does the task, and the value meaning the coding agent.
+assignee_property = "Owner"
+assignee_value = "Claude"
+# Status property and its values.
+status_property = "Status"
+status_todo = "To do"                       # a task is handed over by setting this
+status_in_progress = "In progress"          # set when the bridge picks a task up
+status_review = "Needs review"              # set when a pull request is open
+status_blocked = "Needs review"             # set when the task failed or needs a decision
+# Optional properties. An empty or missing repo property means github.default_repo.
+repo_property = "Repo"
+pr_property = "PR"                          # url property that receives the pull request link
+
+[github]
+# GitHub organisation or user that owns the repositories.
+org = "your-org"
+# Repository used when the task does not name one.
+default_repo = "your-site"
+
+# Only repositories listed here can be worked on. One table per repository.
+[github.repos.your-site]
+base = "main"                               # branch to start from and open pull requests against
+build = "pnpm install --frozen-lockfile && pnpm build"   # optional; run in the sandbox to make a preview
+output = "dist"                             # folder the build writes, relative to the repository
+pages_project = "your-pages-project"        # optional; Cloudflare Pages project that receives the preview
+
+[github.repos.your-other-repo]
+base = "main"
+
+[git]
+# Identity used for the commits the coding agent makes.
+name = "Your Team"
+email = "bridge@example.com"
+
+[worker]
+model = "opus"                              # model name passed to Claude Code
+max_budget_usd = 15                         # spending cap for one pass
+timeout_minutes = 60                        # time limit for one pass
+
+# People or agents the coding agent may ask for input after a pass. Each name
+# must match an option of the assignee property. The text says what they cover.
+# Leave the table empty to disable review tasks.
+[reviewers]
+engineering = "build, routes, repository conventions"
+designer = "visual design, tokens, logo use, copy tone"
+ux = "flows, navigation, accessibility, how pages and forms behave"
+
+# Optional. Announces tasks owned by other agents to a webhook. The URL and the
+# key are GROK_WEBHOOK_URL and GROK_WEBHOOK_KEY in the secrets file. Without
+# them this step is skipped. The key is sent as: <auth_header>: <auth_prefix><key>
+[grok_webhook]
+auth_header = "Authorization"
+auth_prefix = "Bearer "
+# Owners whose tasks are not announced, besides assignee_value.
+# Default: the maintainer.
+skip_owners = ["Maintainer"]
