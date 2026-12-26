@@ -43,13 +43,13 @@ sequenceDiagram
 
 ## How a task flows
 
-1. Someone creates a task in the Notion database, sets the owner to the coding agent and the status to the "to do" value, and writes the request in the page body.
+1. Someone creates a task in the Notion database, sets the owner to the coding agent and the status to the "to do" value, and writes the request in the page body. Optionally, one line `Model: <name>` in the page body or the `Notes` property chooses the worker's model. The first such line counts, the body before `Notes`. Only names in `[worker] allowed_models` (`config.toml`) are used; another name runs on the default model and the report says so.
 2. On its next poll the bridge sets the status to the "in progress" value and adds a note to the task.
 3. It clones the repository named by the task (or the default repository) at the configured base branch and creates an `agent/<topic>-<id>` branch.
 4. Claude Code runs in the sandbox with the task text and rules in its prompt, and commits its work on that branch.
 5. Outside the sandbox, the bridge reads the commits back through a clean bare repository, pushes the branch and opens a pull request (or comments on the open one).
 6. If the repository has a build command, the build runs in the sandbox. A preview build with `PREVIEW_BUILD=1` is uploaded to Cloudflare Pages, if a Pages project and an API token are configured. If that build fails, the production build is uploaded instead.
-7. The bridge adds a note with the pull request link, the preview link and the agent's report, and sets the status to the "needs review" value. If the task failed, the agent handed it off, or the pass made no change, the status is the "blocked" value instead.
+7. The bridge adds a note with the pull request link, the preview link and the agent's report, and sets the status to the "needs review" value. If the task failed, the agent handed it off, or the pass made no change, the status is the "blocked" value instead. The report is written whole. Above 60,000 characters, or less where a pull request body would pass GitHub's limit, it is cut, and the text says where the full report is on the bridge machine.
 8. To continue a task, the maintainer answers in the page and sets the status back to "to do". The next pass continues on the same branch and pull request.
 
 An answer can be text in the page or a Notion comment, on the page or on one of its top-level blocks. Comments reach the agent only when the integration has the "Read comments" capability (notion.so/profile/integrations, the bridge's integration, Capabilities); without it the bridge logs that once and passes on the page text alone. Resolved comments are not passed on.
@@ -95,6 +95,7 @@ Environment variables: `BRIDGE_CONFIG` (config path), `BRIDGE_SECRETS` (secrets 
     ./bridge.py notify               # send them now
     ./bridge.py run-local --repo <repo> --title "..." --body-file task.md --no-publish
                                      # run one task without touching Notion
+    python3 -m unittest              # tests, no network
 
 `schema`, `list` and `notify --dry-run` only read from Notion. `run-local` runs the agent for real; with `--no-publish` it stops before the push, the pull request and the upload, and prints the result as JSON.
 
@@ -102,7 +103,7 @@ Environment variables: `BRIDGE_CONFIG` (config path), `BRIDGE_SECRETS` (secrets 
 
 - The Notion API integration may not be allowed to post comments. If so, the bridge writes its notes into the page body as callouts that start with `[Claude Code]`. Earlier notes are given to the agent on later passes, and text added after them is read as the answer.
 - Every report ends with a "How to test" section: the paths to open on the preview and what to look for. The preview is built with `PREVIEW_BUILD=1`, which production builds do not set.
-- After a pass that changed code, the agent can name up to three people from the `[reviewers]` table whose area the change touches. Each gets a task titled `Review: <task>`, owned by them with the "to do" status, holding the pull request, the preview, the test steps and a question. They write their input in that page and set it to done. The input is read on the next pass of the original task. A later pass reuses the same review task.
+- After a pass, with or without a code change, the agent can name up to three people from the `[reviewers]` table whose area the work touches. Each gets a task titled `Review: <task>`, owned by them with the "to do" status, holding the pull request and preview (or, when there are none, a pointer to the report on the original task), the test steps and a question. They write their input in that page and set it to done. The input is read on the next pass of the original task. A later pass reuses the same review task. A review task answered without a code change opens no further reviews.
 - When something seems off, or the task needs more than one pass, the agent stops and hands the task to the maintainer. The note then says why, what was done, the proposed next steps and the questions.
 
 ## Announcing tasks to other agents
@@ -117,7 +118,7 @@ On every poll, the bridge also looks for tasks with the "to do" status whose own
 - Previews are static. Server functions and form backends are not part of them.
 - A per-pass time limit and spending cap come from `[worker]`.
 - It is built around one Notion database layout (a title, an owner select and a status property) and one agent, Claude Code. It does not review code itself, merge, or deploy to production.
-- It has no tests and no packaging. It is a single script.
+- It has a few unit tests and no packaging. The bridge is a single script.
 
 ## Northbloom
 
