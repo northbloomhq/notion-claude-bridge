@@ -84,7 +84,7 @@ def clip(text: str, limit: int, full: str) -> str:
     if len(text) <= limit:
         return text
     note = (f"\n\n[Report cut here; it is {len(text)} characters long. The full text is the `result` field of "
-            f"the last JSON line in {full} on the bridge machine, kept until this task's next pass.]")
+            f"the last JSON line in {full} in the state folder on the bridge machine, kept until this task's next pass.]")
     return split_text(text, limit - len(note))[0].rstrip() + note
 
 
@@ -461,6 +461,7 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     work, trusted, jail_state = tdir / "work", tdir / "trusted.git", STATE / "jail"
     tdir.mkdir(parents=True)
     tlog = tdir / "task.log"
+    log_name = f"tasks/{task_id}/task.log"  # as named in reports: no home folder path leaves the machine
     log(f"task {task_id[:8]} -> {slug} {branch} (base {base})")
 
     # 1. Fresh checkout, cloned out here with gh credentials (none are stored in it).
@@ -543,7 +544,7 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     summary = review_re.sub("", summary).rstrip()
     how = re.search(r"^\W*How to test\W*$(.*)\Z", summary, re.M | re.S | re.I)
     result = {"summary": summary, "branch": branch, "pr_url": "", "preview_url": "", "commits": 0,
-              "handoff": marker.group(1) if marker else "", "reviews": reviews, "log": str(tlog),
+              "handoff": marker.group(1) if marker else "", "reviews": reviews, "log": log_name,
               "how_to_test": how.group(1).strip() if how else ""}
     if head_sha == base_sha:
         log("no commits made")
@@ -585,13 +586,13 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     body_file = tdir / "pr_body.md"  # a long body does not fit in one argument
     if open_pr:
         result["pr_url"] = open_pr
-        body_file.write_text(pr_text(f"{flag}## Report on the next pass\n\n", summary, changes, str(tlog)))
+        body_file.write_text(pr_text(f"{flag}## Report on the next pass\n\n", summary, changes, log_name))
         run(["gh", "pr", "comment", open_pr, "--body-file", str(body_file)], check=False, log_to=tlog)
     else:
         head = (f"{flag}Requested by a bot through the Notion task board"
                 f"{' (task ' + task_id + ')' if task_id else ''}.\n\n## Task\n\n{title}\n\n## Report\n\n")
         tail = f"\n\n## Changes{changes}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
-        body_file.write_text(pr_text(head, summary, tail, str(tlog)))
+        body_file.write_text(pr_text(head, summary, tail, log_name))
         pr = run(["gh", "pr", "create", "--repo", slug, "--base", base, "--head", branch,
                   "--title", title[:200], "--body-file", str(body_file)], log_to=tlog)
         result["pr_url"] = pr.stdout.strip().splitlines()[-1]
