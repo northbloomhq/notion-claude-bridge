@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for bridge.py. No network and no worker: python3 -m unittest"""
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import bridge
@@ -93,6 +95,44 @@ class LongText(unittest.TestCase):
         self.assertEqual([len(blocks) for blocks in sent], [2, 2, 1])
         for block_sent in (b for blocks in sent for b in blocks):
             self.assertTrue(block_sent["callout"]["rich_text"][0]["text"]["content"].startswith(bridge.NOTE_PREFIX))
+
+
+class Reviews(unittest.TestCase):
+    PAGE = {"id": "task", "url": "https://notion.so/task",
+            "properties": {"Name": {"type": "title", "title": [{"plain_text": "Compare hosts"}]}}}
+    RESEARCH = {"reviews": {"designer": "the costs", "Claude": "again"}, "commits": 0,
+                "pr_url": "", "preview_url": "", "how_to_test": ""}
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.object(bridge, "STATE", Path(folder.name))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def notion(self):
+        owners = {"type": "select", "select": {"options": [{"name": "designer"}, {"name": "Claude"}]}}
+        cfg = {"assignee_property": "Owner", "assignee_value": "Claude", "status_property": "Status",
+               "status_todo": "To do", "database_id": "db", "maintainer": "Maintainer"}
+        notion = bridge.Notion("token", cfg)
+        notion._schema = {"Name": {"type": "title"}, "Owner": owners, "Status": {"type": "status"}}
+        self.sent = []
+        notion.call = lambda method, path, body=None: self.sent.append(body) or {"id": "review"}
+        return notion
+
+    def test_research_task_asks_without_pull_request(self):
+        self.assertTrue(bridge.wants_reviews("task", self.RESEARCH))
+        self.assertEqual(bridge.request_reviews(self.notion(), self.PAGE, self.RESEARCH), ["designer"])
+        text = str(self.sent[0]["children"])
+        self.assertIn("no pull request and no preview", text)
+        self.assertIn("https://notion.so/task", text)
+        self.assertNotIn("(none)", text)
+
+    def test_review_task_without_commits_opens_nothing(self):
+        bridge.save_state(bridge.REVIEW_STATE, {"task": {"designer": "review"}})
+        self.assertFalse(bridge.wants_reviews("review", self.RESEARCH))
+        self.assertTrue(bridge.wants_reviews("review", {**self.RESEARCH, "commits": 1}))
+        self.assertFalse(bridge.wants_reviews("task", {**self.RESEARCH, "reviews": {}}))
 
 
 if __name__ == "__main__":

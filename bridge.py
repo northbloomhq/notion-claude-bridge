@@ -485,9 +485,10 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
                      + "\nAfter \"How to test\", end the report with one line for each teammate whose area this\n"
                        "change touches, in exactly this form:\n"
                        "REVIEW <Name>: <the specific thing you want them to check or answer>\n"
+                       "This also holds for research or writing tasks where you made no commits.\n"
                        "Use only names from the list, at most three, and only where their input could change\n"
-                       "the result. Each of them gets a review task with the preview and your \"How to test\"\n"
-                       "steps, and their answers come back to you on the next pass. If there is nothing for a\n"
+                       "the result. Each of them gets a review task with your \"How to test\" steps and the\n"
+                       "preview if there is one, and their answers come back to you on the next pass. If there is nothing for a\n"
                        "teammate to judge, write no REVIEW lines.\n")
     prompt = AGENT_PROMPT.format(repo=repo, branch=branch, base=base, title=title, body=body or "(no further details)",
                                  note_prefix=NOTE_PREFIX, continued=continued, reviewers=reviewers,
@@ -709,6 +710,15 @@ def comment_input(n: Notion, page_id: str) -> str:
             + "\n".join(line for _, line in sorted(entries)))
 
 
+def wants_reviews(page_id: str, res: dict) -> bool:
+    """Whether the teammates the worker named are to be asked."""
+    if not res["reviews"]:
+        return False
+    # A review task answered without a code change must not open reviews of its own.
+    opened = {rid for mine in load_state(REVIEW_STATE).values() for rid in mine.values()}
+    return bool(res["commits"]) or page_id not in opened
+
+
 def request_reviews(n: Notion, page: dict, res: dict) -> list[str]:
     """Open (or reopen) one review task per teammate the worker named. Returns the names asked."""
     nc, pid = n.cfg, page["id"]
@@ -720,15 +730,22 @@ def request_reviews(n: Notion, page: dict, res: dict) -> list[str]:
     title = page_title(page)
     asked = []
     for name, ask in res["reviews"].items():
+        if name == nc["assignee_value"]:
+            continue  # a review task owned by the coding agent would be picked up as new work
         if name not in options:
             log(f"review for {name!r} skipped: not an option of {owner_prop}")
             continue
         stamp = time.strftime("%Y-%m-%d %H:%M")
+        if res["pr_url"] or res["preview_url"]:
+            where = (f"Pull request: {res['pr_url'] or '(none)'}\nPreview: {res['preview_url'] or '(none)'}\n"
+                     f"Original task: {page.get('url', '')}")
+        else:
+            where = ("This pass has no pull request and no preview. Read the report on the original task page: "
+                     f"{page.get('url', '')}")
         request = [
             para(f"{NOTE_PREFIX} {stamp}: Claude Code asks for your input on \"{title}\"."),
             para(f"What to check: {ask}"),
-            para(f"Pull request: {res['pr_url'] or '(none)'}\nPreview: {res['preview_url'] or '(none)'}\n"
-                 f"Original task: {page.get('url', '')}"),
+            para(where),
             para("How to test", "heading_3"),
             para(res["how_to_test"] or "See the report in the original task."),
             para("How to answer", "heading_3"),
@@ -848,7 +865,7 @@ def process_waiting(cfg: dict, secrets: dict) -> int:
             log(f"task {pid[:8]} model {model}")
             res = do_task(cfg, secrets, task_id=pid.replace("-", ""), title=title, model=model,
                           body=f"{body}\n\nTask fields:\n{extra}{comment_input(n, pid)}{reviewer_input(n, pid)}", repo=repo)
-            asked = request_reviews(n, page, res) if res["reviews"] and res["commits"] else []
+            asked = request_reviews(n, page, res) if wants_reviews(pid, res) else []
             lines = [model_note] if model_note else []
             if res["handoff"]:
                 lines.append(f"Handing this to {nc['maintainer']} before more work is done: {res['handoff']}")
