@@ -43,6 +43,10 @@ SECRETS_PATH = Path(os.environ.get("BRIDGE_SECRETS", Path.home() / ".config/nort
 STATE = Path(os.environ.get("BRIDGE_STATE", Path.home() / ".local/state/northbloom-bridge"))
 NOTION_VERSION = "2022-06-28"
 NOTE_PREFIX = "[Claude Code]"  # marks notes the bridge writes into a task page
+CHUNK = 1900             # Notion allows 2000 characters in one rich-text object
+BATCH = 100              # and 100 of them in a block, 100 blocks in one append call
+REPORT_CAP = 60000       # longest report written to a task page or pull request
+GITHUB_BODY_CAP = 65536  # GitHub's limit for a pull request body or comment
 
 
 def log(*parts: object) -> None:
@@ -51,6 +55,47 @@ def log(*parts: object) -> None:
 
 class BridgeError(Exception):
     """A task failed in a way worth reporting back on the task."""
+
+
+# ---------------------------------------------------------------- long text
+
+def split_text(text: str, size: int = CHUNK) -> list[str]:
+    """Pieces of at most `size` characters that join back to `text`.
+
+    Each cut is after a paragraph, else a line, else a word, if one ends in
+    the second half of the piece.
+    """
+    pieces = []
+    while len(text) > size:
+        for mark in ("\n\n", "\n", " "):
+            at = text.rfind(mark, size // 2, size)
+            if at >= 0:
+                end = at + len(mark)
+                break
+        else:
+            end = size
+        pieces.append(text[:end])
+        text = text[end:]
+    return pieces + [text] if text else pieces
+
+
+def clip(text: str, limit: int, full: str) -> str:
+    """`text` within `limit` characters, saying so and where the rest is if it was cut."""
+    if len(text) <= limit:
+        return text
+    note = (f"\n\n[Report cut here; it is {len(text)} characters long. The full text is the `result` field of "
+            f"the last JSON line in {full} on the bridge machine, kept until this task's next pass.]")
+    return split_text(text, limit - len(note))[0].rstrip() + note
+
+
+def rich_text(chunks: list[str]) -> list[dict]:
+    return [{"type": "text", "text": {"content": c}} for c in chunks]
+
+
+def pr_text(head: str, report: str, tail: str, full: str) -> str:
+    """A pull request body or comment that stays under GitHub's limit."""
+    room = GITHUB_BODY_CAP - len(head) - len(tail)
+    return head + clip(report, min(REPORT_CAP, room), full) + tail
 
 
 # ---------------------------------------------------------------- config
@@ -161,11 +206,12 @@ class Notion:
         self.call("PATCH", f"/pages/{page_id}", {"properties": props})
 
     def comment(self, page_id: str, text: str) -> None:
-        chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)][:10]
-        rich = [{"type": "text", "text": {"content": c}} for c in chunks]
+        chunks = split_text(text)
+        groups = [chunks[i:i + BATCH] for i in range(0, len(chunks), BATCH)]
         if self._can_comment:
             try:
-                self.call("POST", "/comments", {"parent": {"page_id": page_id}, "rich_text": rich})
+                for group in groups:
+                    self.call("POST", "/comments", {"parent": {"page_id": page_id}, "rich_text": rich_text(group)})
                 return
             except RuntimeError as err:
                 if "restricted_resource" not in str(err):
@@ -174,13 +220,16 @@ class Notion:
                 self._can_comment = False
                 log("notion: comments not permitted for this integration; writing notes into the page body")
         stamp = time.strftime("%Y-%m-%d %H:%M")
-        rich[0]["text"]["content"] = f"{NOTE_PREFIX} {stamp}: " + rich[0]["text"]["content"]
-        self.call("PATCH", f"/blocks/{page_id}/children", {"children": [
-            {"object": "block", "type": "callout", "callout": {"rich_text": rich, "icon": {"type": "emoji", "emoji": "🤖"}}},
-        ]})
+        # Every callout starts with the prefix, so body_text can tell that it is ours.
+        self.append(page_id, [
+            {"object": "block", "type": "callout", "callout": {
+                "rich_text": rich_text([f"{NOTE_PREFIX} {stamp}: {group[0]}"] + group[1:]),
+                "icon": {"type": "emoji", "emoji": "🤖"}}}
+            for group in groups])
 
     def append(self, page_id: str, blocks: list[dict]) -> None:
-        self.call("PATCH", f"/blocks/{page_id}/children", {"children": blocks})
+        for i in range(0, len(blocks), BATCH):
+            self.call("PATCH", f"/blocks/{page_id}/children", {"children": blocks[i:i + BATCH]})
 
     def own_id(self) -> str:
         if self._own_id is None:
@@ -306,8 +355,10 @@ def pick_model(worker: dict, *texts: str) -> tuple[str, str]:
 # ---------------------------------------------------------------- shell
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict | None = None,
-        timeout: int = 600, check: bool = True, log_to: Path | None = None) -> subprocess.CompletedProcess:
-    res = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, text=True,
+        timeout: int = 600, check: bool = True, log_to: Path | None = None,
+        stdin_text: str | None = None) -> subprocess.CompletedProcess:
+    res = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, text=True, input=stdin_text,
+                         stdin=None if stdin_text is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if log_to:
         with open(log_to, "a") as fh:
@@ -449,9 +500,11 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     if fake:
         agent_cmd = ["sh", "-c", fake]
     else:
-        agent_cmd = ["claude", "-p", prompt, "--dangerously-skip-permissions", "--output-format", "json",
+        agent_cmd = ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json",
                      "--model", model or worker["model"], "--max-budget-usd", str(worker["max_budget_usd"])]
-    res = run(sandbox + agent_cmd, env=env, timeout=worker["timeout_minutes"] * 60, check=False, log_to=tlog)
+    # The prompt holds earlier reports and can pass the size limit of one argument, so it goes on stdin.
+    res = run(sandbox + agent_cmd, env=env, timeout=worker["timeout_minutes"] * 60, check=False,
+              log_to=tlog, stdin_text=prompt)
     summary = res.stdout.strip()
     if not fake:
         out = None
@@ -489,7 +542,7 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     summary = review_re.sub("", summary).rstrip()
     how = re.search(r"^\W*How to test\W*$(.*)\Z", summary, re.M | re.S | re.I)
     result = {"summary": summary, "branch": branch, "pr_url": "", "preview_url": "", "commits": 0,
-              "handoff": marker.group(1) if marker else "", "reviews": reviews,
+              "handoff": marker.group(1) if marker else "", "reviews": reviews, "log": str(tlog),
               "how_to_test": how.group(1).strip() if how else ""}
     if head_sha == base_sha:
         log("no commits made")
@@ -527,18 +580,19 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     flag = f"**Needs {cfg['notion']['maintainer']} before more work is done:** {result['handoff']}\n\n" if result["handoff"] else ""
     open_pr = run(["gh", "pr", "list", "--repo", slug, "--head", branch, "--state", "open",
                    "--json", "url", "--jq", ".[0].url // empty"], check=False, log_to=tlog).stdout.strip()
-    pr_body = (f"{flag}Requested by a bot through the Notion task board"
-               f"{' (task ' + task_id + ')' if task_id else ''}.\n\n## Task\n\n{title}\n\n"
-               f"## Report\n\n{summary[:6000]}\n\n## Changes\n\n```\n{stat[:3000]}\n```\n\n"
-               "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n")
+    changes = f"\n\n```\n{stat[:3000]}\n```"
+    body_file = tdir / "pr_body.md"  # a long body does not fit in one argument
     if open_pr:
         result["pr_url"] = open_pr
-        run(["gh", "pr", "comment", open_pr, "--body",
-             f"{flag}## Report on the next pass\n\n{summary[:6000]}\n\n```\n{stat[:3000]}\n```"],
-            check=False, log_to=tlog)
+        body_file.write_text(pr_text(f"{flag}## Report on the next pass\n\n", summary, changes, str(tlog)))
+        run(["gh", "pr", "comment", open_pr, "--body-file", str(body_file)], check=False, log_to=tlog)
     else:
+        head = (f"{flag}Requested by a bot through the Notion task board"
+                f"{' (task ' + task_id + ')' if task_id else ''}.\n\n## Task\n\n{title}\n\n## Report\n\n")
+        tail = f"\n\n## Changes{changes}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
+        body_file.write_text(pr_text(head, summary, tail, str(tlog)))
         pr = run(["gh", "pr", "create", "--repo", slug, "--base", base, "--head", branch,
-                  "--title", title[:200], "--body", pr_body], log_to=tlog)
+                  "--title", title[:200], "--body-file", str(body_file)], log_to=tlog)
         result["pr_url"] = pr.stdout.strip().splitlines()[-1]
 
     # 6. Static preview: only the built files are uploaded, from a clean directory,
@@ -579,9 +633,7 @@ def save_state(name: str, data: dict) -> None:
 
 
 def para(text: str, kind: str = "paragraph") -> dict:
-    chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)][:20] or [""]
-    return {"object": "block", "type": kind,
-            kind: {"rich_text": [{"type": "text", "text": {"content": c}} for c in chunks]}}
+    return {"object": "block", "type": kind, kind: {"rich_text": rich_text(split_text(text)[:BATCH] or [""])}}
 
 
 # ---------------------------------------------------------------- review tasks
@@ -810,7 +862,7 @@ def process_waiting(cfg: dict, secrets: dict) -> int:
             if not res["commits"]:
                 lines.append("No code change was made in this pass.")
             lines.append("")
-            lines.append(res["summary"][:6000])
+            lines.append(clip(res["summary"], REPORT_CAP, res["log"]))
             n.comment(pid, "\n".join(lines))
             extra_props = {}
             pr_prop = nc.get("pr_property")
