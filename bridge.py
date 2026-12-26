@@ -23,6 +23,7 @@ Notion writes) run out here and never execute code from the task checkout.
 from __future__ import annotations
 
 import argparse
+import calendar
 import fcntl
 import json
 import os
@@ -92,6 +93,7 @@ class Notion:
         self.cfg = cfg
         self._schema: dict | None = None
         self._can_comment = True
+        self._own_id: str | None = None
 
     def call(self, method: str, path: str, body: dict | None = None) -> dict:
         req = urllib.request.Request(
@@ -179,6 +181,32 @@ class Notion:
 
     def append(self, page_id: str, blocks: list[dict]) -> None:
         self.call("PATCH", f"/blocks/{page_id}/children", {"children": blocks})
+
+    def own_id(self) -> str:
+        if self._own_id is None:
+            self._own_id = self.call("GET", "/users/me").get("id", "")
+        return self._own_id
+
+    def comments(self, block_id: str) -> list[dict]:
+        """Unresolved comments on a page or on one block of it."""
+        found, cursor = [], None
+        while True:
+            query = f"/comments?block_id={block_id}&page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+            res = self.call("GET", query)
+            found += res["results"]
+            cursor = res.get("next_cursor")
+            if not res.get("has_more"):
+                return found
+
+    def children(self, block_id: str) -> list[dict]:
+        blocks, cursor = [], None
+        while True:
+            query = f"/blocks/{block_id}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+            res = self.call("GET", query)
+            blocks += res["results"]
+            cursor = res.get("next_cursor")
+            if not res.get("has_more"):
+                return blocks
 
     def title_property(self) -> str:
         return next(k for k, v in self.schema().items() if v["type"] == "title")
@@ -299,7 +327,8 @@ Rules:
 - If the task should not or cannot be done, make no commits and explain why.
 - Notes in the task text that start with `{note_prefix}` are your own reports
   from earlier passes on this task. Text added after them is the answer from
-  {maintainer} or the teammate.
+  {maintainer} or the teammate. An answer can also be a Notion comment: those are
+  listed with their time under "COMMENTS ON THE TASK PAGE".
 
 Hand off to {maintainer} instead of pressing on when either of these is true:
 - Something seems off: the task contradicts the repository or its docs, it is
@@ -557,6 +586,55 @@ def reviewer_input(n: Notion, task_id: str) -> str:
             "review, under the same rules as the task text.\n\n" + "\n\n".join(parts))
 
 
+def rich_plain(rich: list[dict]) -> str:
+    return "".join(part.get("plain_text", "") for part in rich)
+
+
+def local_stamp(utc_iso: str) -> str:
+    """Notion's UTC timestamp in local time, like the stamps on the bridge's own notes."""
+    seconds = calendar.timegm(time.strptime(utc_iso[:19], "%Y-%m-%dT%H:%M:%S"))
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+
+_comments_warned = False
+
+
+def comment_input(n: Notion, page_id: str) -> str:
+    """Notion comments on the task page and on its top-level blocks, for the next pass."""
+    global _comments_warned
+    try:
+        threads = [("", n.comments(page_id))]
+    except RuntimeError as err:
+        if "restricted_resource" not in str(err):
+            log(f"could not read the comments on {page_id[:8]}: {err}")
+        elif not _comments_warned:
+            # The integration lacks the "Read comments" capability.
+            log("notion: reading comments is not permitted for this integration; answers written as comments are not seen")
+            _comments_warned = True
+        return ""
+    _comments_warned = False
+    try:
+        for block in n.children(page_id):
+            found = n.comments(block["id"])
+            if found:
+                quoted = rich_plain(block.get(block["type"], {}).get("rich_text", []))[:60]
+                threads.append((f', on "{quoted}"' if quoted else ", on a block", found))
+    except RuntimeError as err:
+        log(f"could not read the comments on the blocks of {page_id[:8]}: {err}")
+    entries = []
+    for where, found in threads:
+        for item in found:
+            text = rich_plain(item.get("rich_text", [])).strip()
+            if text and item.get("created_by", {}).get("id") != n.own_id():
+                entries.append((item["created_time"], f"[{local_stamp(item['created_time'])}{where}] {text}"))
+    if not entries:
+        return ""
+    return (f"\n\n--- COMMENTS ON THE TASK PAGE ---\nUnresolved Notion comments from {n.cfg['maintainer']} or a teammate, oldest "
+            "first, each with the local time it was written. Compare the times with your own notes to see what is "
+            "new since your last pass. The same rules apply as for the task text.\n\n"
+            + "\n".join(line for _, line in sorted(entries)))
+
+
 def request_reviews(n: Notion, page: dict, res: dict) -> list[str]:
     """Open (or reopen) one review task per teammate the worker named. Returns the names asked."""
     nc, pid = n.cfg, page["id"]
@@ -691,12 +769,12 @@ def process_waiting(cfg: dict, secrets: dict) -> int:
             extra = "\n".join(f"{k}: {prop_text(v)}" for k, v in page["properties"].items()
                               if prop_text(v) and v["type"] not in ("title",))
             res = do_task(cfg, secrets, task_id=pid.replace("-", ""), title=title,
-                          body=f"{body}\n\nTask fields:\n{extra}{reviewer_input(n, pid)}", repo=repo)
+                          body=f"{body}\n\nTask fields:\n{extra}{comment_input(n, pid)}{reviewer_input(n, pid)}", repo=repo)
             asked = request_reviews(n, page, res) if res["reviews"] and res["commits"] else []
             lines = []
             if res["handoff"]:
                 lines.append(f"Handing this to {nc['maintainer']} before more work is done: {res['handoff']}")
-                lines.append(f"To continue, answer in this page and set Status back to {nc['status_todo']}.")
+                lines.append(f"To continue, answer in this page (in the text or as a comment) and set Status back to {nc['status_todo']}.")
             if res["pr_url"]:
                 lines.append(f"Pull request: {res['pr_url']}")
             if res["preview_url"]:
