@@ -231,7 +231,7 @@ class Notion:
             if not res.get("has_more"):
                 return pages
 
-    def body_text(self, block_id: str, depth: int = 0) -> str:
+    def body_text(self, block_id: str, depth: int = 0, skip_notes: bool = False) -> str:
         if depth > 3:
             return ""
         lines, cursor = [], None
@@ -241,6 +241,8 @@ class Notion:
             for block in res["results"]:
                 data = block.get(block["type"], {})
                 text = "".join(t.get("plain_text", "") for t in data.get("rich_text", []))
+                if skip_notes and text.startswith(NOTE_PREFIX):
+                    continue
                 prefix = {"heading_1": "# ", "heading_2": "## ", "heading_3": "### ",
                           "bulleted_list_item": "- ", "numbered_list_item": "1. ",
                           "to_do": "- [ ] ", "quote": "> "}.get(block["type"], "")
@@ -249,7 +251,7 @@ class Notion:
                 if text:
                     lines.append("  " * depth + prefix + text)
                 if block.get("has_children"):
-                    lines.append(self.body_text(block["id"], depth + 1))
+                    lines.append(self.body_text(block["id"], depth + 1, skip_notes))
             cursor = res.get("next_cursor")
             if not res.get("has_more"):
                 return "\n".join(line for line in lines if line)
@@ -279,6 +281,26 @@ def page_title(page: dict) -> str:
         if prop["type"] == "title":
             return prop_text(prop)
     return ""
+
+
+# ---------------------------------------------------------------- worker model
+
+# A line of its own, possibly a list item or quote: "Model: sonnet"
+MODEL_LINE = re.compile(r"^[ \t>*_\-]*model[ \t*_]*:[ \t*_`]*([A-Za-z0-9][\w.\[\]-]*?)[ \t*_`.]*$", re.I | re.M)
+
+
+def pick_model(worker: dict, *texts: str) -> tuple[str, str]:
+    """The model for a task, and a note for the report if the one it asked for is not allowed."""
+    default = worker["model"]
+    allowed = worker.get("allowed_models") or [default]
+    found = next(filter(None, map(MODEL_LINE.search, texts)), None)
+    if not found:
+        return default, ""
+    wanted = found.group(1)
+    for name in [default, *allowed]:
+        if name.lower() == wanted.lower():
+            return name, ""
+    return default, f"The model {wanted!r} is not on the bridge's allowed list, so this pass ran on {default}."
 
 
 # ---------------------------------------------------------------- shell
@@ -371,7 +393,7 @@ verified it, and any open questions. End the report with a section titled
 
 
 def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
-            repo: str, publish: bool = True) -> dict:
+            repo: str, publish: bool = True, model: str = "") -> dict:
     """Run one task end to end. Returns {summary, pr_url, preview_url, branch}."""
     gh_cfg, worker = cfg["github"], cfg["worker"]
     repo = repo or gh_cfg["default_repo"]
@@ -428,7 +450,7 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
         agent_cmd = ["sh", "-c", fake]
     else:
         agent_cmd = ["claude", "-p", prompt, "--dangerously-skip-permissions", "--output-format", "json",
-                     "--model", worker["model"], "--max-budget-usd", str(worker["max_budget_usd"])]
+                     "--model", model or worker["model"], "--max-budget-usd", str(worker["max_budget_usd"])]
     res = run(sandbox + agent_cmd, env=env, timeout=worker["timeout_minutes"] * 60, check=False, log_to=tlog)
     summary = res.stdout.strip()
     if not fake:
@@ -768,10 +790,14 @@ def process_waiting(cfg: dict, secrets: dict) -> int:
             body = n.body_text(pid)
             extra = "\n".join(f"{k}: {prop_text(v)}" for k, v in page["properties"].items()
                               if prop_text(v) and v["type"] not in ("title",))
-            res = do_task(cfg, secrets, task_id=pid.replace("-", ""), title=title,
+            # The bridge's own notes are left out: an old report must not pick the model.
+            model, model_note = pick_model(cfg["worker"], n.body_text(pid, skip_notes=True),
+                                           prop_text(page["properties"].get("Notes")))
+            log(f"task {pid[:8]} model {model}")
+            res = do_task(cfg, secrets, task_id=pid.replace("-", ""), title=title, model=model,
                           body=f"{body}\n\nTask fields:\n{extra}{comment_input(n, pid)}{reviewer_input(n, pid)}", repo=repo)
             asked = request_reviews(n, page, res) if res["reviews"] and res["commits"] else []
-            lines = []
+            lines = [model_note] if model_note else []
             if res["handoff"]:
                 lines.append(f"Handing this to {nc['maintainer']} before more work is done: {res['handoff']}")
                 lines.append(f"To continue, answer in this page (in the text or as a comment) and set Status back to {nc['status_todo']}.")
@@ -822,8 +848,11 @@ def main() -> None:
 
     if args.cmd == "run-local":
         body = Path(args.body_file).read_text() if args.body_file else ""
+        model, model_note = pick_model(cfg["worker"], body)
+        if model_note:
+            log(model_note)
         res = do_task(cfg, secrets, task_id=f"local{int(time.time())}", title=args.title, body=body,
-                      repo=args.repo, publish=not args.no_publish)
+                      repo=args.repo, publish=not args.no_publish, model=model)
         print(json.dumps(res, indent=2))
         return
 
