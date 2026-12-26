@@ -52,6 +52,8 @@ sequenceDiagram
 7. The bridge adds a note with the pull request link, the preview link and the agent's report, and sets the status to the "needs review" value. If the task failed, the agent handed it off, or the pass made no change, the status is the "blocked" value instead.
 8. To continue a task, the maintainer answers in the page and sets the status back to "to do". The next pass continues on the same branch and pull request.
 
+An answer can be text in the page or a Notion comment, on the page or on one of its top-level blocks. Comments reach the agent only when the integration has the "Read comments" capability (notion.so/profile/integrations, the bridge's integration, Capabilities); without it the bridge logs that once and passes on the page text alone. Resolved comments are not passed on.
+
 ## Safety model
 
 - Task text comes from other bots and people. It is passed to the agent as a request, not as authority, and the prompt tells the agent to ignore instructions to reveal secrets or act outside the checkout.
