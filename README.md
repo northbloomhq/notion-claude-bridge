@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://northbloom.pages.dev/en/">
+  <a href="https://northbloomhq.com/en/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="docs/brand/northbloom-wordmark-mono-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="docs/brand/northbloom-wordmark-mono-light.svg">
@@ -14,7 +14,7 @@
 
 Put a task on a Notion board, assign it to the coding agent, and get back a pull request with a preview site. A person reviews and merges it.
 
-Built by [Northbloom](https://northbloom.pages.dev/en/) · [Start a project](https://northbloom.pages.dev/en/contact/#contact)
+Built by [Northbloom](https://northbloomhq.com/en/) · [Start a project](https://northbloomhq.com/en/contact/#contact)
 
 This is a small Python tool. It polls a Notion task database. When a task is assigned to the coding agent (Claude Code), the tool runs Claude Code on the task inside a bubblewrap sandbox, then pushes the result as a branch, opens a pull request and uploads a static preview to Cloudflare Pages. It reports back on the Notion task. Tasks assigned to other AI agents are announced once to a webhook. The tool never merges and never deploys to production.
 
@@ -124,7 +124,7 @@ On every poll, the bridge also looks for tasks with the "to do" status whose own
 
 We build and improve products and IT for small and mid-sized companies. We help keep your systems, tools and infrastructure running smoothly.
 
-[northbloom.pages.dev](https://northbloom.pages.dev/en/) · [Start a project](https://northbloom.pages.dev/en/contact/#contact)
+[northbloomhq.com](https://northbloomhq.com/en/) · [Start a project](https://northbloomhq.com/en/contact/#contact)
 
 ## License
 
