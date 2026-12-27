@@ -50,6 +50,8 @@ email = "bridge@example.com"
 
 [worker]
 model = "opus"                              # model name passed to Claude Code
+# A task may ask for one of these with a line "Model: <name>"; model above is the default.
+allowed_models = ["opus", "sonnet", "fable"]
 max_budget_usd = 15                         # spending cap for one pass
 timeout_minutes = 60                        # time limit for one pass
 

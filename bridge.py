@@ -23,6 +23,7 @@ Notion writes) run out here and never execute code from the task checkout.
 from __future__ import annotations
 
 import argparse
+import calendar
 import fcntl
 import json
 import os
@@ -42,6 +43,10 @@ SECRETS_PATH = Path(os.environ.get("BRIDGE_SECRETS", Path.home() / ".config/nort
 STATE = Path(os.environ.get("BRIDGE_STATE", Path.home() / ".local/state/northbloom-bridge"))
 NOTION_VERSION = "2022-06-28"
 NOTE_PREFIX = "[Claude Code]"  # marks notes the bridge writes into a task page
+CHUNK = 1900             # Notion allows 2000 characters in one rich-text object
+BATCH = 100              # and 100 of them in a block, 100 blocks in one append call
+REPORT_CAP = 60000       # longest report written to a task page or pull request
+GITHUB_BODY_CAP = 65536  # GitHub's limit for a pull request body or comment
 
 
 def log(*parts: object) -> None:
@@ -50,6 +55,47 @@ def log(*parts: object) -> None:
 
 class BridgeError(Exception):
     """A task failed in a way worth reporting back on the task."""
+
+
+# ---------------------------------------------------------------- long text
+
+def split_text(text: str, size: int = CHUNK) -> list[str]:
+    """Pieces of at most `size` characters that join back to `text`.
+
+    Each cut is after a paragraph, else a line, else a word, if one ends in
+    the second half of the piece.
+    """
+    pieces = []
+    while len(text) > size:
+        for mark in ("\n\n", "\n", " "):
+            at = text.rfind(mark, size // 2, size)
+            if at >= 0:
+                end = at + len(mark)
+                break
+        else:
+            end = size
+        pieces.append(text[:end])
+        text = text[end:]
+    return pieces + [text] if text else pieces
+
+
+def clip(text: str, limit: int, full: str) -> str:
+    """`text` within `limit` characters, saying so and where the rest is if it was cut."""
+    if len(text) <= limit:
+        return text
+    note = (f"\n\n[Report cut here; it is {len(text)} characters long. The full text is the `result` field of "
+            f"the last JSON line in {full} in the state folder on the bridge machine, kept until this task's next pass.]")
+    return split_text(text, limit - len(note))[0].rstrip() + note
+
+
+def rich_text(chunks: list[str]) -> list[dict]:
+    return [{"type": "text", "text": {"content": c}} for c in chunks]
+
+
+def pr_text(head: str, report: str, tail: str, full: str) -> str:
+    """A pull request body or comment that stays under GitHub's limit."""
+    room = GITHUB_BODY_CAP - len(head) - len(tail)
+    return head + clip(report, min(REPORT_CAP, room), full) + tail
 
 
 # ---------------------------------------------------------------- config
@@ -92,6 +138,7 @@ class Notion:
         self.cfg = cfg
         self._schema: dict | None = None
         self._can_comment = True
+        self._own_id: str | None = None
 
     def call(self, method: str, path: str, body: dict | None = None) -> dict:
         req = urllib.request.Request(
@@ -159,11 +206,12 @@ class Notion:
         self.call("PATCH", f"/pages/{page_id}", {"properties": props})
 
     def comment(self, page_id: str, text: str) -> None:
-        chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)][:10]
-        rich = [{"type": "text", "text": {"content": c}} for c in chunks]
+        chunks = split_text(text)
+        groups = [chunks[i:i + BATCH] for i in range(0, len(chunks), BATCH)]
         if self._can_comment:
             try:
-                self.call("POST", "/comments", {"parent": {"page_id": page_id}, "rich_text": rich})
+                for group in groups:
+                    self.call("POST", "/comments", {"parent": {"page_id": page_id}, "rich_text": rich_text(group)})
                 return
             except RuntimeError as err:
                 if "restricted_resource" not in str(err):
@@ -172,13 +220,42 @@ class Notion:
                 self._can_comment = False
                 log("notion: comments not permitted for this integration; writing notes into the page body")
         stamp = time.strftime("%Y-%m-%d %H:%M")
-        rich[0]["text"]["content"] = f"{NOTE_PREFIX} {stamp}: " + rich[0]["text"]["content"]
-        self.call("PATCH", f"/blocks/{page_id}/children", {"children": [
-            {"object": "block", "type": "callout", "callout": {"rich_text": rich, "icon": {"type": "emoji", "emoji": "🤖"}}},
-        ]})
+        # Every callout starts with the prefix, so body_text can tell that it is ours.
+        self.append(page_id, [
+            {"object": "block", "type": "callout", "callout": {
+                "rich_text": rich_text([f"{NOTE_PREFIX} {stamp}: {group[0]}"] + group[1:]),
+                "icon": {"type": "emoji", "emoji": "🤖"}}}
+            for group in groups])
 
     def append(self, page_id: str, blocks: list[dict]) -> None:
-        self.call("PATCH", f"/blocks/{page_id}/children", {"children": blocks})
+        for i in range(0, len(blocks), BATCH):
+            self.call("PATCH", f"/blocks/{page_id}/children", {"children": blocks[i:i + BATCH]})
+
+    def own_id(self) -> str:
+        if self._own_id is None:
+            self._own_id = self.call("GET", "/users/me").get("id", "")
+        return self._own_id
+
+    def comments(self, block_id: str) -> list[dict]:
+        """Unresolved comments on a page or on one block of it."""
+        found, cursor = [], None
+        while True:
+            query = f"/comments?block_id={block_id}&page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+            res = self.call("GET", query)
+            found += res["results"]
+            cursor = res.get("next_cursor")
+            if not res.get("has_more"):
+                return found
+
+    def children(self, block_id: str) -> list[dict]:
+        blocks, cursor = [], None
+        while True:
+            query = f"/blocks/{block_id}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else "")
+            res = self.call("GET", query)
+            blocks += res["results"]
+            cursor = res.get("next_cursor")
+            if not res.get("has_more"):
+                return blocks
 
     def title_property(self) -> str:
         return next(k for k, v in self.schema().items() if v["type"] == "title")
@@ -203,7 +280,7 @@ class Notion:
             if not res.get("has_more"):
                 return pages
 
-    def body_text(self, block_id: str, depth: int = 0) -> str:
+    def body_text(self, block_id: str, depth: int = 0, skip_notes: bool = False) -> str:
         if depth > 3:
             return ""
         lines, cursor = [], None
@@ -213,6 +290,8 @@ class Notion:
             for block in res["results"]:
                 data = block.get(block["type"], {})
                 text = "".join(t.get("plain_text", "") for t in data.get("rich_text", []))
+                if skip_notes and text.startswith(NOTE_PREFIX):
+                    continue
                 prefix = {"heading_1": "# ", "heading_2": "## ", "heading_3": "### ",
                           "bulleted_list_item": "- ", "numbered_list_item": "1. ",
                           "to_do": "- [ ] ", "quote": "> "}.get(block["type"], "")
@@ -221,7 +300,7 @@ class Notion:
                 if text:
                     lines.append("  " * depth + prefix + text)
                 if block.get("has_children"):
-                    lines.append(self.body_text(block["id"], depth + 1))
+                    lines.append(self.body_text(block["id"], depth + 1, skip_notes))
             cursor = res.get("next_cursor")
             if not res.get("has_more"):
                 return "\n".join(line for line in lines if line)
@@ -253,11 +332,33 @@ def page_title(page: dict) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- worker model
+
+# A line of its own, possibly a list item or quote: "Model: sonnet"
+MODEL_LINE = re.compile(r"^[ \t>*_\-]*model[ \t*_]*:[ \t*_`]*([A-Za-z0-9][\w.\[\]-]*?)[ \t*_`.]*$", re.I | re.M)
+
+
+def pick_model(worker: dict, *texts: str) -> tuple[str, str]:
+    """The model for a task, and a note for the report if the one it asked for is not allowed."""
+    default = worker["model"]
+    allowed = worker.get("allowed_models") or [default]
+    found = next(filter(None, map(MODEL_LINE.search, texts)), None)
+    if not found:
+        return default, ""
+    wanted = found.group(1)
+    for name in [default, *allowed]:
+        if name.lower() == wanted.lower():
+            return name, ""
+    return default, f"The model {wanted!r} is not on the bridge's allowed list, so this pass ran on {default}."
+
+
 # ---------------------------------------------------------------- shell
 
 def run(cmd: list[str], *, cwd: Path | None = None, env: dict | None = None,
-        timeout: int = 600, check: bool = True, log_to: Path | None = None) -> subprocess.CompletedProcess:
-    res = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, text=True,
+        timeout: int = 600, check: bool = True, log_to: Path | None = None,
+        stdin_text: str | None = None) -> subprocess.CompletedProcess:
+    res = subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, text=True, input=stdin_text,
+                         stdin=None if stdin_text is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if log_to:
         with open(log_to, "a") as fh:
@@ -299,7 +400,8 @@ Rules:
 - If the task should not or cannot be done, make no commits and explain why.
 - Notes in the task text that start with `{note_prefix}` are your own reports
   from earlier passes on this task. Text added after them is the answer from
-  {maintainer} or the teammate.
+  {maintainer} or the teammate. An answer can also be a Notion comment: those are
+  listed with their time under "COMMENTS ON THE TASK PAGE".
 
 Hand off to {maintainer} instead of pressing on when either of these is true:
 - Something seems off: the task contradicts the repository or its docs, it is
@@ -342,7 +444,7 @@ verified it, and any open questions. End the report with a section titled
 
 
 def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
-            repo: str, publish: bool = True) -> dict:
+            repo: str, publish: bool = True, model: str = "") -> dict:
     """Run one task end to end. Returns {summary, pr_url, preview_url, branch}."""
     gh_cfg, worker = cfg["github"], cfg["worker"]
     repo = repo or gh_cfg["default_repo"]
@@ -359,6 +461,7 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     work, trusted, jail_state = tdir / "work", tdir / "trusted.git", STATE / "jail"
     tdir.mkdir(parents=True)
     tlog = tdir / "task.log"
+    log_name = f"tasks/{task_id}/task.log"  # as named in reports: no home folder path leaves the machine
     log(f"task {task_id[:8]} -> {slug} {branch} (base {base})")
 
     # 1. Fresh checkout, cloned out here with gh credentials (none are stored in it).
@@ -383,9 +486,10 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
                      + "\nAfter \"How to test\", end the report with one line for each teammate whose area this\n"
                        "change touches, in exactly this form:\n"
                        "REVIEW <Name>: <the specific thing you want them to check or answer>\n"
+                       "This also holds for research or writing tasks where you made no commits.\n"
                        "Use only names from the list, at most three, and only where their input could change\n"
-                       "the result. Each of them gets a review task with the preview and your \"How to test\"\n"
-                       "steps, and their answers come back to you on the next pass. If there is nothing for a\n"
+                       "the result. Each of them gets a review task with your \"How to test\" steps and the\n"
+                       "preview if there is one, and their answers come back to you on the next pass. If there is nothing for a\n"
                        "teammate to judge, write no REVIEW lines.\n")
     prompt = AGENT_PROMPT.format(repo=repo, branch=branch, base=base, title=title, body=body or "(no further details)",
                                  note_prefix=NOTE_PREFIX, continued=continued, reviewers=reviewers,
@@ -398,9 +502,11 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     if fake:
         agent_cmd = ["sh", "-c", fake]
     else:
-        agent_cmd = ["claude", "-p", prompt, "--dangerously-skip-permissions", "--output-format", "json",
-                     "--model", worker["model"], "--max-budget-usd", str(worker["max_budget_usd"])]
-    res = run(sandbox + agent_cmd, env=env, timeout=worker["timeout_minutes"] * 60, check=False, log_to=tlog)
+        agent_cmd = ["claude", "-p", "--dangerously-skip-permissions", "--output-format", "json",
+                     "--model", model or worker["model"], "--max-budget-usd", str(worker["max_budget_usd"])]
+    # The prompt holds earlier reports and can pass the size limit of one argument, so it goes on stdin.
+    res = run(sandbox + agent_cmd, env=env, timeout=worker["timeout_minutes"] * 60, check=False,
+              log_to=tlog, stdin_text=prompt)
     summary = res.stdout.strip()
     if not fake:
         out = None
@@ -438,7 +544,7 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     summary = review_re.sub("", summary).rstrip()
     how = re.search(r"^\W*How to test\W*$(.*)\Z", summary, re.M | re.S | re.I)
     result = {"summary": summary, "branch": branch, "pr_url": "", "preview_url": "", "commits": 0,
-              "handoff": marker.group(1) if marker else "", "reviews": reviews,
+              "handoff": marker.group(1) if marker else "", "reviews": reviews, "log": log_name,
               "how_to_test": how.group(1).strip() if how else ""}
     if head_sha == base_sha:
         log("no commits made")
@@ -476,18 +582,19 @@ def do_task(cfg: dict, secrets: dict, *, task_id: str, title: str, body: str,
     flag = f"**Needs {cfg['notion']['maintainer']} before more work is done:** {result['handoff']}\n\n" if result["handoff"] else ""
     open_pr = run(["gh", "pr", "list", "--repo", slug, "--head", branch, "--state", "open",
                    "--json", "url", "--jq", ".[0].url // empty"], check=False, log_to=tlog).stdout.strip()
-    pr_body = (f"{flag}Requested by a bot through the Notion task board"
-               f"{' (task ' + task_id + ')' if task_id else ''}.\n\n## Task\n\n{title}\n\n"
-               f"## Report\n\n{summary[:6000]}\n\n## Changes\n\n```\n{stat[:3000]}\n```\n\n"
-               "🤖 Generated with [Claude Code](https://claude.com/claude-code)\n")
+    changes = f"\n\n```\n{stat[:3000]}\n```"
+    body_file = tdir / "pr_body.md"  # a long body does not fit in one argument
     if open_pr:
         result["pr_url"] = open_pr
-        run(["gh", "pr", "comment", open_pr, "--body",
-             f"{flag}## Report on the next pass\n\n{summary[:6000]}\n\n```\n{stat[:3000]}\n```"],
-            check=False, log_to=tlog)
+        body_file.write_text(pr_text(f"{flag}## Report on the next pass\n\n", summary, changes, log_name))
+        run(["gh", "pr", "comment", open_pr, "--body-file", str(body_file)], check=False, log_to=tlog)
     else:
+        head = (f"{flag}Requested by a bot through the Notion task board"
+                f"{' (task ' + task_id + ')' if task_id else ''}.\n\n## Task\n\n{title}\n\n## Report\n\n")
+        tail = f"\n\n## Changes{changes}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n"
+        body_file.write_text(pr_text(head, summary, tail, log_name))
         pr = run(["gh", "pr", "create", "--repo", slug, "--base", base, "--head", branch,
-                  "--title", title[:200], "--body", pr_body], log_to=tlog)
+                  "--title", title[:200], "--body-file", str(body_file)], log_to=tlog)
         result["pr_url"] = pr.stdout.strip().splitlines()[-1]
 
     # 6. Static preview: only the built files are uploaded, from a clean directory,
@@ -528,9 +635,7 @@ def save_state(name: str, data: dict) -> None:
 
 
 def para(text: str, kind: str = "paragraph") -> dict:
-    chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)][:20] or [""]
-    return {"object": "block", "type": kind,
-            kind: {"rich_text": [{"type": "text", "text": {"content": c}} for c in chunks]}}
+    return {"object": "block", "type": kind, kind: {"rich_text": rich_text(split_text(text)[:BATCH] or [""])}}
 
 
 # ---------------------------------------------------------------- review tasks
@@ -557,6 +662,64 @@ def reviewer_input(n: Notion, task_id: str) -> str:
             "review, under the same rules as the task text.\n\n" + "\n\n".join(parts))
 
 
+def rich_plain(rich: list[dict]) -> str:
+    return "".join(part.get("plain_text", "") for part in rich)
+
+
+def local_stamp(utc_iso: str) -> str:
+    """Notion's UTC timestamp in local time, like the stamps on the bridge's own notes."""
+    seconds = calendar.timegm(time.strptime(utc_iso[:19], "%Y-%m-%dT%H:%M:%S"))
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+
+_comments_warned = False
+
+
+def comment_input(n: Notion, page_id: str) -> str:
+    """Notion comments on the task page and on its top-level blocks, for the next pass."""
+    global _comments_warned
+    try:
+        threads = [("", n.comments(page_id))]
+    except RuntimeError as err:
+        if "restricted_resource" not in str(err):
+            log(f"could not read the comments on {page_id[:8]}: {err}")
+        elif not _comments_warned:
+            # The integration lacks the "Read comments" capability.
+            log("notion: reading comments is not permitted for this integration; answers written as comments are not seen")
+            _comments_warned = True
+        return ""
+    _comments_warned = False
+    try:
+        for block in n.children(page_id):
+            found = n.comments(block["id"])
+            if found:
+                quoted = rich_plain(block.get(block["type"], {}).get("rich_text", []))[:60]
+                threads.append((f', on "{quoted}"' if quoted else ", on a block", found))
+    except RuntimeError as err:
+        log(f"could not read the comments on the blocks of {page_id[:8]}: {err}")
+    entries = []
+    for where, found in threads:
+        for item in found:
+            text = rich_plain(item.get("rich_text", [])).strip()
+            if text and item.get("created_by", {}).get("id") != n.own_id():
+                entries.append((item["created_time"], f"[{local_stamp(item['created_time'])}{where}] {text}"))
+    if not entries:
+        return ""
+    return (f"\n\n--- COMMENTS ON THE TASK PAGE ---\nUnresolved Notion comments from {n.cfg['maintainer']} or a teammate, oldest "
+            "first, each with the local time it was written. Compare the times with your own notes to see what is "
+            "new since your last pass. The same rules apply as for the task text.\n\n"
+            + "\n".join(line for _, line in sorted(entries)))
+
+
+def wants_reviews(page_id: str, res: dict) -> bool:
+    """Whether the teammates the worker named are to be asked."""
+    if not res["reviews"]:
+        return False
+    # A review task answered without a code change must not open reviews of its own.
+    opened = {rid for mine in load_state(REVIEW_STATE).values() for rid in mine.values()}
+    return bool(res["commits"]) or page_id not in opened
+
+
 def request_reviews(n: Notion, page: dict, res: dict) -> list[str]:
     """Open (or reopen) one review task per teammate the worker named. Returns the names asked."""
     nc, pid = n.cfg, page["id"]
@@ -568,15 +731,22 @@ def request_reviews(n: Notion, page: dict, res: dict) -> list[str]:
     title = page_title(page)
     asked = []
     for name, ask in res["reviews"].items():
+        if name == nc["assignee_value"]:
+            continue  # a review task owned by the coding agent would be picked up as new work
         if name not in options:
             log(f"review for {name!r} skipped: not an option of {owner_prop}")
             continue
         stamp = time.strftime("%Y-%m-%d %H:%M")
+        if res["pr_url"] or res["preview_url"]:
+            where = (f"Pull request: {res['pr_url'] or '(none)'}\nPreview: {res['preview_url'] or '(none)'}\n"
+                     f"Original task: {page.get('url', '')}")
+        else:
+            where = ("This pass has no pull request and no preview. Read the report on the original task page: "
+                     f"{page.get('url', '')}")
         request = [
             para(f"{NOTE_PREFIX} {stamp}: Claude Code asks for your input on \"{title}\"."),
             para(f"What to check: {ask}"),
-            para(f"Pull request: {res['pr_url'] or '(none)'}\nPreview: {res['preview_url'] or '(none)'}\n"
-                 f"Original task: {page.get('url', '')}"),
+            para(where),
             para("How to test", "heading_3"),
             para(res["how_to_test"] or "See the report in the original task."),
             para("How to answer", "heading_3"),
@@ -690,13 +860,17 @@ def process_waiting(cfg: dict, secrets: dict) -> int:
             body = n.body_text(pid)
             extra = "\n".join(f"{k}: {prop_text(v)}" for k, v in page["properties"].items()
                               if prop_text(v) and v["type"] not in ("title",))
-            res = do_task(cfg, secrets, task_id=pid.replace("-", ""), title=title,
-                          body=f"{body}\n\nTask fields:\n{extra}{reviewer_input(n, pid)}", repo=repo)
-            asked = request_reviews(n, page, res) if res["reviews"] and res["commits"] else []
-            lines = []
+            # The bridge's own notes are left out: an old report must not pick the model.
+            model, model_note = pick_model(cfg["worker"], n.body_text(pid, skip_notes=True),
+                                           prop_text(page["properties"].get("Notes")))
+            log(f"task {pid[:8]} model {model}")
+            res = do_task(cfg, secrets, task_id=pid.replace("-", ""), title=title, model=model,
+                          body=f"{body}\n\nTask fields:\n{extra}{comment_input(n, pid)}{reviewer_input(n, pid)}", repo=repo)
+            asked = request_reviews(n, page, res) if wants_reviews(pid, res) else []
+            lines = [model_note] if model_note else []
             if res["handoff"]:
                 lines.append(f"Handing this to {nc['maintainer']} before more work is done: {res['handoff']}")
-                lines.append(f"To continue, answer in this page and set Status back to {nc['status_todo']}.")
+                lines.append(f"To continue, answer in this page (in the text or as a comment) and set Status back to {nc['status_todo']}.")
             if res["pr_url"]:
                 lines.append(f"Pull request: {res['pr_url']}")
             if res["preview_url"]:
@@ -706,7 +880,7 @@ def process_waiting(cfg: dict, secrets: dict) -> int:
             if not res["commits"]:
                 lines.append("No code change was made in this pass.")
             lines.append("")
-            lines.append(res["summary"][:6000])
+            lines.append(clip(res["summary"], REPORT_CAP, res["log"]))
             n.comment(pid, "\n".join(lines))
             extra_props = {}
             pr_prop = nc.get("pr_property")
@@ -744,8 +918,11 @@ def main() -> None:
 
     if args.cmd == "run-local":
         body = Path(args.body_file).read_text() if args.body_file else ""
+        model, model_note = pick_model(cfg["worker"], body)
+        if model_note:
+            log(model_note)
         res = do_task(cfg, secrets, task_id=f"local{int(time.time())}", title=args.title, body=body,
-                      repo=args.repo, publish=not args.no_publish)
+                      repo=args.repo, publish=not args.no_publish, model=model)
         print(json.dumps(res, indent=2))
         return
 
